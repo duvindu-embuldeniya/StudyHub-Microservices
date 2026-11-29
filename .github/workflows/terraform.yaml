@@ -1,10 +1,9 @@
 name: GCP Infrastructure Provision
-# on:
-#   push:
-#     branches:
-#       - main
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - feature/cloud-implementation
 
 jobs:
   terraform:
