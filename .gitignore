@@ -6,4 +6,3 @@ studyhub-cloud-version/Terraform/.terraform.lock.hcl
 studyhub-cloud-version/Terraform/key.json
 studyhub-cloud-version/Terraform/*.tfvars
 
-studyhub-cloud-version/K8S-Manifests
