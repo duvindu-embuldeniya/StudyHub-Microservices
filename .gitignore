@@ -1,4 +1,8 @@
 studyhub-cloud-version/venv/
 studyhub-cloud-version/.env
 
-staticfiles/
+studyhub-cloud-version/Terraform/.terraform/
+studyhub-cloud-version/Terraform/.terraform.lock.hcl
+studyhub-cloud-version/Terraform/key.json
+studyhub-cloud-version/Terraform/*.tfvars
+
