@@ -2,9 +2,6 @@ name: CI - Build & Push Application
 
 on:
   workflow_dispatch:
-  push:
-    branches:
-      - feature/cloud-implementation
 
 env:
   PROJECT_ID: ${{ secrets.PROJECT_ID }}
