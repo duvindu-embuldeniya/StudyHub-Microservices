@@ -1,13 +1,28 @@
-FROM --platform=linux/amd64 python:3.13.3-bookworm
+FROM python:3.13.3-bookworm
 
-ENV PYTHONBUFFERED=1
+ENV PYTHONUNBUFFERED=1
 
-WORKDIR /simply
+WORKDIR /app
 
 COPY requirements.txt .
-
-RUN pip3 install -r requirements.txt
+RUN pip install --no-cache-dir -r requirements.txt
 
 COPY . .
 
-CMD python manage.py migrate --noinput && python manage.py runserver 0.0.0.0:8000
+RUN useradd -m appuser && chown -R appuser:appuser /app
+USER appuser
+
+EXPOSE 8000
+
+CMD ["sh", "-c", "\
+    (python manage.py makemigrations --noinput --verbosity 0 && \
+    python manage.py migrate --noinput --verbosity 0) >/dev/null 2>&1 || \
+    echo 'DB_DOWN \"GET /migrate/\" 503 label=1'; \
+    gunicorn settings.wsgi:application \
+    --bind 0.0.0.0:8000 \
+    --workers 3 \
+    --worker-class gthread \
+    --threads 4 \
+    --timeout 30 \
+    --error-logfile /app/gunicorn-error.log \
+"]
