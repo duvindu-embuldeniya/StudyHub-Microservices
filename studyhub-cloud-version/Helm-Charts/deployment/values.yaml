@@ -1,4 +1,4 @@
-namespace: logger
+namespace: dev
 app:
   name: app
   image:
