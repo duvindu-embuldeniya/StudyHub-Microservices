@@ -1,4 +1,4 @@
-name: CI
+name: Microservices CI (Unit & E2E Tests)
 
 on:
   pull_request:
