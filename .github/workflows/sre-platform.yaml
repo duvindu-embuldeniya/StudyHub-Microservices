@@ -1,0 +1,556 @@
+name: Monitoring Stack Deployment
+
+on:
+  workflow_dispatch:
+    inputs:
+      namespace:
+        description: "Kubernetes namespace to deploy into"
+        required: true
+        type: choice
+        options:
+          - dev
+
+permissions:
+  contents: read
+
+env:
+  GCP_PROJECT_ID: ${{ secrets.PROJECT_ID }}
+  GKE_CLUSTER: ${{ secrets.CLUSTER_NAME }}
+  GKE_ZONE: ${{ secrets.ZONE }}
+  K8S_NAMESPACE: ${{ github.event.inputs.namespace }}
+
+jobs:
+  monitoring-deploy:
+    name: Deploy Monitoring Stack
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - name: Setup Google Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+        with:
+          install_components: gke-gcloud-auth-plugin
+
+      - name: Connect to GKE Cluster
+        run: gcloud container clusters get-credentials "$GKE_CLUSTER" --zone "$GKE_ZONE" --project "$GCP_PROJECT_ID"
+
+      - name: Ensure namespace exists
+        run: kubectl create namespace "$K8S_NAMESPACE" --dry-run=client -o yaml | kubectl apply -f -
+
+      - name: Fix namespace ownership for Helm
+        run: |
+          kubectl label namespace "$K8S_NAMESPACE" app.kubernetes.io/managed-by=Helm --overwrite
+          kubectl annotate namespace "$K8S_NAMESPACE" meta.helm.sh/release-name=prometheus --overwrite
+          kubectl annotate namespace "$K8S_NAMESPACE" meta.helm.sh/release-namespace="$K8S_NAMESPACE" --overwrite
+
+      - name: Setup Helm
+        uses: azure/setup-helm@v4
+
+      - name: Add Helm repos
+        run: |
+          set -e
+          helm repo add prometheus-community https://prometheus-community.github.io/helm-charts
+          helm repo add grafana https://grafana.github.io/helm-charts
+          helm repo add grafana-community https://grafana-community.github.io/helm-charts
+          helm repo update
+
+      - name: Install/Upgrade Prometheus + Grafana
+        run: |
+          set -e
+          helm upgrade --install prometheus prometheus-community/kube-prometheus-stack \
+            --namespace "$K8S_NAMESPACE" \
+            --create-namespace \
+            --set grafana.persistence.enabled=true \
+            --set grafana.persistence.type=statefulset \
+            --set grafana.persistence.size=5Gi \
+            --set grafana.persistence.storageClassName=standard-rwo \
+            --set-string grafana.adminUser="${{ secrets.GRAFANA_ADMIN_USER }}" \
+            --set-string grafana.adminPassword="${{ secrets.GRAFANA_ADMIN_PASSWORD }}" \
+            --set grafana.resources.requests.cpu=300m \
+            --set grafana.resources.requests.memory=512Mi \
+            --set grafana.resources.limits.cpu=800m \
+            --set grafana.resources.limits.memory=1Gi \
+            --set grafana.defaultDashboardsEnabled=false \
+            --set defaultRules.create=false \
+            --set alertmanager.enabled=false \
+            --set nodeExporter.enabled=false \
+            --set prometheus.prometheusSpec.serviceMonitorSelectorNilUsesHelmValues=false \
+            --set prometheus.prometheusSpec.podMonitorSelectorNilUsesHelmValues=false \
+            --set prometheus.prometheusSpec.ruleSelectorNilUsesHelmValues=false \
+            --set prometheus.prometheusSpec.probeSelectorNilUsesHelmValues=false \
+            --set prometheus.prometheusSpec.enableRemoteWriteReceiver=true \
+            --set prometheus.prometheusSpec.retention=5d \
+            --set prometheus.prometheusSpec.retentionSize=4GB \
+            --set prometheus.prometheusSpec.storageSpec.volumeClaimTemplate.spec.resources.requests.storage=5Gi \
+            --set prometheus.prometheusSpec.storageSpec.volumeClaimTemplate.spec.storageClassName=standard-rwo \
+            --set prometheus.prometheusSpec.resources.requests.cpu=500m \
+            --set prometheus.prometheusSpec.resources.requests.memory=1Gi \
+            --set prometheus.prometheusSpec.resources.limits.cpu=1000m \
+            --set prometheus.prometheusSpec.resources.limits.memory=2Gi \
+            --set kube-state-metrics.resources.requests.cpu=50m \
+            --set kube-state-metrics.resources.requests.memory=64Mi \
+            --set kube-state-metrics.resources.limits.cpu=100m \
+            --set kube-state-metrics.resources.limits.memory=128Mi \
+            --set prometheusOperator.resources.requests.cpu=50m \
+            --set prometheusOperator.resources.requests.memory=64Mi \
+            --set prometheusOperator.resources.limits.cpu=100m \
+            --set prometheusOperator.resources.limits.memory=128Mi \
+            --atomic \
+            --timeout 10m
+
+      - name: Write Loki values file
+        run: |
+          cat <<EOF > loki-values.yaml
+          deploymentMode: SingleBinary
+
+          loki:
+            auth_enabled: false
+            commonConfig:
+              replication_factor: 1
+            storage:
+              type: filesystem
+            schemaConfig:
+              configs:
+                - from: "2024-01-01"
+                  store: tsdb
+                  object_store: filesystem
+                  schema: v13
+                  index:
+                    prefix: loki_index_
+                    period: 24h
+            limits_config:
+              query_timeout: 300s
+              max_query_length: 0
+              max_entries_limit_per_query: 5000
+              retention_period: 120h
+            compactor:
+              retention_enabled: true
+              delete_request_store: filesystem
+
+          singleBinary:
+            replicas: 1
+            persistence:
+              enabled: true
+              size: 10Gi
+              storageClass: standard-rwo
+            resources:
+              requests:
+                cpu: 250m
+                memory: 1Gi
+              limits:
+                cpu: 1000m
+                memory: 4Gi
+            service:
+              type: ClusterIP
+
+          read:
+            replicas: 0
+          write:
+            replicas: 0
+          backend:
+            replicas: 0
+
+          gateway:
+            enabled: false
+
+          test:
+            enabled: false
+
+          lokiCanary:
+            enabled: false
+
+          chunksCache:
+            enabled: false
+
+          resultsCache:
+            enabled: true
+          EOF
+          cat loki-values.yaml
+
+      - name: Install/Upgrade Loki
+        run: |
+          set -e
+          helm upgrade --install loki grafana-community/loki \
+            --namespace "$K8S_NAMESPACE" \
+            --create-namespace \
+            -f loki-values.yaml \
+            --atomic \
+            --timeout 10m
+
+      - name: Write Tempo values file
+        run: |
+          cat <<EOF > tempo-values.yaml
+          tempo:
+            retention: 120h
+            reportingEnabled: false
+
+            metricsGenerator:
+              enabled: true
+              remoteWriteUrl: "http://prometheus-kube-prometheus-prometheus.$K8S_NAMESPACE.svc.cluster.local:9090/api/v1/write"
+              storage:
+                path: /var/tempo/generator/wal
+              traces_storage:
+                path: /var/tempo/generator/traces
+
+            overrides:
+              defaults:
+                metrics_generator:
+                  processors:
+                    - service-graphs
+                    - span-metrics
+                compaction:
+                  block_retention: 120h
+
+            receivers:
+              jaeger:
+                protocols:
+                  grpc:
+                    endpoint: null
+                  thrift_binary:
+                    endpoint: null
+                  thrift_compact:
+                    endpoint: null
+                  thrift_http:
+                    endpoint: null
+              otlp:
+                protocols:
+                  grpc:
+                    endpoint: "0.0.0.0:4317"
+                  http:
+                    endpoint: "0.0.0.0:4318"
+
+            resources:
+              requests:
+                cpu: 100m
+                memory: 1Gi
+              limits:
+                cpu: 1000m
+                memory: 2Gi
+
+          persistence:
+            enabled: true
+            storageClassName: standard-rwo
+            size: 10Gi
+
+          serviceMonitor:
+            enabled: true
+          EOF
+          cat tempo-values.yaml
+
+      - name: Install/Upgrade Tempo
+        run: |
+          set -e
+          helm upgrade --install tempo grafana-community/tempo \
+            --namespace "$K8S_NAMESPACE" \
+            --create-namespace \
+            -f tempo-values.yaml \
+            --atomic \
+            --timeout 10m
+
+      - name: Write Alloy config file
+        run: |
+          cat <<'EOF' > alloy-values.yaml
+          alloy:
+            alloy:
+              configMap:
+                content: |
+                  discovery.kubernetes "kubernetes_pods" {
+                    role = "pod"
+
+                    selectors {
+                      role  = "pod"
+                      field = "spec.nodeName=" + coalesce(sys.env("HOSTNAME"), constants.hostname)
+                    }
+                  }
+
+                  discovery.relabel "kubernetes_pods" {
+                    targets = discovery.kubernetes.kubernetes_pods.targets
+
+                    rule {
+                      source_labels = ["__meta_kubernetes_pod_controller_name"]
+                      regex         = "([0-9a-z-.]+?)(-[0-9a-f]{8,10})?"
+                      target_label  = "__tmp_controller_name"
+                    }
+
+                    rule {
+                      source_labels = ["__meta_kubernetes_pod_label_app_kubernetes_io_name", "__meta_kubernetes_pod_label_app", "__tmp_controller_name", "__meta_kubernetes_pod_name"]
+                      regex         = "^;*([^;]+)(;.*)?$"
+                      target_label  = "app"
+                    }
+
+                    rule {
+                      source_labels = ["__meta_kubernetes_pod_label_app_kubernetes_io_instance", "__meta_kubernetes_pod_label_instance"]
+                      regex         = "^;*([^;]+)(;.*)?$"
+                      target_label  = "instance"
+                    }
+
+                    rule {
+                      source_labels = ["__meta_kubernetes_namespace"]
+                      target_label  = "namespace"
+                    }
+
+                    rule {
+                      source_labels = ["namespace", "app"]
+                      separator     = "/"
+                      target_label  = "job"
+                    }
+
+                    rule {
+                      source_labels = ["__meta_kubernetes_pod_name"]
+                      target_label  = "pod"
+                    }
+
+                    rule {
+                      source_labels = ["__meta_kubernetes_pod_container_name"]
+                      target_label  = "container"
+                    }
+
+                    rule {
+                      source_labels = ["__meta_kubernetes_pod_uid", "__meta_kubernetes_pod_container_name"]
+                      separator     = "/"
+                      target_label  = "__path__"
+                      replacement   = "/var/log/pods/*$1/*.log"
+                    }
+                  }
+
+                  loki.source.file "kubernetes_pods" {
+                    targets    = discovery.relabel.kubernetes_pods.output
+                    forward_to = [loki.process.kubernetes_pods.receiver]
+
+                    file_match {
+                      enabled = true
+                    }
+                  }
+
+                  loki.process "kubernetes_pods" {
+                    forward_to = [loki.write.default.receiver]
+
+                    stage.cri { }
+
+                    stage.limit {
+                      rate  = 1000
+                      burst = 2000
+                    }
+
+                    stage.truncate {
+                      rule {
+                        limit       = "250KiB"
+                        source_type = "line"
+                      }
+                    }
+                  }
+
+                  loki.write "default" {
+                    endpoint {
+                      url = "http://loki.__NAMESPACE__.svc.cluster.local:3100/loki/api/v1/push"
+                    }
+                  }
+
+                  otelcol.receiver.otlp "default" {
+                    grpc {
+                      endpoint = "0.0.0.0:4317"
+                    }
+
+                    http {
+                      endpoint = "0.0.0.0:4318"
+                    }
+
+                    output {
+                      traces = [otelcol.processor.k8sattributes.default.input]
+                    }
+                  }
+
+                  // Adds the namespace of the pod that sent each trace as k8s.namespace.name. The pod is found from
+                  // the address the traces come from.
+                  otelcol.processor.k8sattributes "default" {
+                    extract {
+                      metadata = ["k8s.namespace.name"]
+                    }
+
+                    pod_association {
+                      source {
+                        from = "connection"
+                      }
+                    }
+
+                    output {
+                      traces = [otelcol.processor.filter.probes.input]
+                    }
+                  }
+
+                  // Drops the spans of probe and metrics-scrape calls (readiness, liveness, startup, /metrics) and
+                  // static files (scripts, styles, images, fonts), so only real requests are stored and counted.
+                  otelcol.processor.filter "probes" {
+                    error_mode = "ignore"
+
+                    traces {
+                      span = [
+                        "attributes[\"http.target\"] != nil and IsMatch(attributes[\"http.target\"], \"^/(health(/(live|ready|started))?|healthz|livez|readyz|actuator/(health(/.*)?|prometheus|metrics)|metrics)([?].*)?$\")",
+                        "attributes[\"url.path\"] != nil and IsMatch(attributes[\"url.path\"], \"^/(health(/(live|ready|started))?|healthz|livez|readyz|actuator/(health(/.*)?|prometheus|metrics)|metrics)([?].*)?$\")",
+                        "name == \"grpc.health.v1.Health/Check\"",
+                        "attributes[\"http.target\"] != nil and IsMatch(attributes[\"http.target\"], \"^(/(assets|images|static|_next/static|_next/image)(/.*)?|/manifest[.]json|/favicon[.]ico|/robots[.]txt|.*[.](js|mjs|css|map|svg|png|jpg|jpeg|gif|ico|webp|woff2?|ttf|eot))([?].*)?$\")",
+                        "attributes[\"url.path\"] != nil and IsMatch(attributes[\"url.path\"], \"^(/(assets|images|static|_next/static|_next/image)(/.*)?|/manifest[.]json|/favicon[.]ico|/robots[.]txt|.*[.](js|mjs|css|map|svg|png|jpg|jpeg|gif|ico|webp|woff2?|ttf|eot))([?].*)?$\")",
+                      ]
+                    }
+
+                    output {
+                      traces = [otelcol.processor.batch.default.input]
+                    }
+                  }
+
+                  otelcol.processor.batch "default" {
+                    output {
+                      traces = [otelcol.exporter.otlp.tempo.input]
+                    }
+                  }
+
+                  otelcol.exporter.otlp "tempo" {
+                    client {
+                      endpoint = "tempo.__NAMESPACE__.svc.cluster.local:4317"
+
+                      tls {
+                        insecure = true
+                      }
+                    }
+                  }
+
+                  prometheus.exporter.unix "node" {
+                    procfs_path    = "/host/proc"
+                    sysfs_path     = "/host/sys"
+                    rootfs_path    = "/host/root"
+                    udev_data_path = "/host/root/run/udev/data"
+
+                    filesystem {
+                      mount_points_exclude = "^/(dev|proc|sys|run/containerd/.+|var/lib/docker/.+|var/lib/kubelet/.+)($|/)"
+                      fs_types_exclude     = "^(autofs|binfmt_misc|bpf|cgroup2?|configfs|debugfs|devpts|devtmpfs|fusectl|hugetlbfs|iso9660|mqueue|nsfs|overlay|proc|procfs|pstore|rpc_pipefs|securityfs|selinuxfs|squashfs|sysfs|tracefs|erofs)$"
+                    }
+                  }
+
+              storagePath: /var/lib/alloy/data
+
+              extraPorts:
+                - name: otlp-grpc
+                  port: 4317
+                  targetPort: 4317
+                  protocol: TCP
+                - name: otlp-http
+                  port: 4318
+                  targetPort: 4318
+                  protocol: TCP
+
+              mounts:
+                varlog: true
+                extra:
+                  - name: alloy-data
+                    mountPath: /var/lib/alloy
+                  - name: host-proc
+                    mountPath: /host/proc
+                    readOnly: true
+                  - name: host-sys
+                    mountPath: /host/sys
+                    readOnly: true
+                  - name: host-root
+                    mountPath: /host/root
+                    mountPropagation: HostToContainer
+                    readOnly: true
+
+              securityContext:
+                runAsUser: 0
+                runAsGroup: 0
+
+              resources:
+                requests:
+                  cpu: 50m
+                  memory: 256Mi
+                limits:
+                  cpu: 300m
+                  memory: 1Gi
+
+            controller:
+              hostNetwork: true
+              hostPID: true
+              dnsPolicy: ClusterFirstWithHostNet
+
+              tolerations:
+                - operator: Exists
+
+              volumes:
+                extra:
+                  - name: alloy-data
+                    hostPath:
+                      path: /var/lib/alloy
+                      type: DirectoryOrCreate
+                  - name: host-proc
+                    hostPath:
+                      path: /proc
+                  - name: host-sys
+                    hostPath:
+                      path: /sys
+                  - name: host-root
+                    hostPath:
+                      path: /
+
+            rbac:
+              rules:
+                - apiGroups: [""]
+                  resources: ["pods"]
+                  verbs: ["get", "list", "watch"]
+              clusterRules:
+                - apiGroups: [""]
+                  resources: ["pods"]
+                  verbs: ["get", "list", "watch"]
+
+            serviceMonitor:
+              enabled: true
+          EOF
+          sed -i "s/__NAMESPACE__/$K8S_NAMESPACE/g" alloy-values.yaml
+          cat alloy-values.yaml
+
+      - name: Install/Upgrade Alloy
+        run: |
+          set -e
+          helm upgrade --install alloy grafana/alloy \
+            --namespace "$K8S_NAMESPACE" \
+            --create-namespace \
+            -f alloy-values.yaml \
+            --atomic \
+            --timeout 10m
+
+      - name: Apply Alloy node-exporter PodMonitor
+        run: |
+          set -e
+          cat <<EOF | kubectl apply -f -
+          apiVersion: monitoring.coreos.com/v1
+          kind: PodMonitor
+          metadata:
+            name: alloy-node-exporter
+            namespace: $K8S_NAMESPACE
+          spec:
+            selector:
+              matchLabels:
+                app.kubernetes.io/name: alloy
+                app.kubernetes.io/instance: alloy
+            podMetricsEndpoints:
+              - port: http-metrics
+                path: /api/v0/component/prometheus.exporter.unix.node/metrics
+                relabelings:
+                  - targetLabel: job
+                    replacement: node-exporter
+                  - sourceLabels: [__meta_kubernetes_pod_ip]
+                    targetLabel: instance
+                    replacement: "\$1:9100"
+          EOF
+
+      - name: Verify pods
+        run: |
+          kubectl get pods --namespace "$K8S_NAMESPACE"
+          kubectl get svc --namespace "$K8S_NAMESPACE"
