@@ -99,6 +99,9 @@ jobs:
             --set ingress.staticIpName="$STATIC_IP_NAME" \
             --set ingress.managedCertName="app-mc" \
             --set ingress.appHost="www.duvindu.org" \
+            --set ingress.grafanaHost="grafana.duvindu.org" \
+            --set ingress.grafanaService.name="prometheus-grafana" \
+            --set ingress.grafanaService.port="80" \
             --set secrets.dbName="$DB_NAME" \
             --set secrets.dbUser="$DB_USER" \
             --set secrets.dbPass="$DB_PASS" \

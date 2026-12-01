@@ -82,6 +82,10 @@ ingress:
   staticIpName: ""
   managedCertName: ""
   appHost: ""
+  grafanaHost: ""
+  grafanaService:
+    name: ""
+    port: ""
 hpa:
   minReplicas: 1
   maxReplicas: 2
