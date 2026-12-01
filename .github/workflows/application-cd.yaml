@@ -18,6 +18,7 @@ env:
   PROJECT_ID: ${{ secrets.PROJECT_ID }}
   GKE_CLUSTER: ${{ secrets.CLUSTER_NAME }}
   GKE_ZONE: ${{ secrets.ZONE }}
+  CLOUDSDK_CONTAINER_USE_APPLICATION_DEFAULT_CREDENTIALS: true
   GAR_REGION: ${{ secrets.GAR_LOCATION }}
   GAR_REPOSITORY: ${{ secrets.GAR_REPOSITORY_NAME }}
   IMAGE_NAME: uni-research-app
