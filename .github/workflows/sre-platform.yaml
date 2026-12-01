@@ -260,257 +260,256 @@ jobs:
         run: |
           cat <<'EOF' > alloy-values.yaml
           alloy:
-            alloy:
-              configMap:
-                content: |
-                  discovery.kubernetes "kubernetes_pods" {
-                    role = "pod"
+            configMap:
+              content: |
+                discovery.kubernetes "kubernetes_pods" {
+                  role = "pod"
 
-                    selectors {
-                      role  = "pod"
-                      field = "spec.nodeName=" + coalesce(sys.env("HOSTNAME"), constants.hostname)
-                    }
+                  selectors {
+                    role  = "pod"
+                    field = "spec.nodeName=" + coalesce(sys.env("HOSTNAME"), constants.hostname)
+                  }
+                }
+
+                discovery.relabel "kubernetes_pods" {
+                  targets = discovery.kubernetes.kubernetes_pods.targets
+
+                  rule {
+                    source_labels = ["__meta_kubernetes_pod_controller_name"]
+                    regex         = "([0-9a-z-.]+?)(-[0-9a-f]{8,10})?"
+                    target_label  = "__tmp_controller_name"
                   }
 
-                  discovery.relabel "kubernetes_pods" {
-                    targets = discovery.kubernetes.kubernetes_pods.targets
+                  rule {
+                    source_labels = ["__meta_kubernetes_pod_label_app_kubernetes_io_name", "__meta_kubernetes_pod_label_app", "__tmp_controller_name", "__meta_kubernetes_pod_name"]
+                    regex         = "^;*([^;]+)(;.*)?$"
+                    target_label  = "app"
+                  }
 
+                  rule {
+                    source_labels = ["__meta_kubernetes_pod_label_app_kubernetes_io_instance", "__meta_kubernetes_pod_label_instance"]
+                    regex         = "^;*([^;]+)(;.*)?$"
+                    target_label  = "instance"
+                  }
+
+                  rule {
+                    source_labels = ["__meta_kubernetes_namespace"]
+                    target_label  = "namespace"
+                  }
+
+                  rule {
+                    source_labels = ["namespace", "app"]
+                    separator     = "/"
+                    target_label  = "job"
+                  }
+
+                  rule {
+                    source_labels = ["__meta_kubernetes_pod_name"]
+                    target_label  = "pod"
+                  }
+
+                  rule {
+                    source_labels = ["__meta_kubernetes_pod_container_name"]
+                    target_label  = "container"
+                  }
+
+                  rule {
+                    source_labels = ["__meta_kubernetes_pod_uid", "__meta_kubernetes_pod_container_name"]
+                    separator     = "/"
+                    target_label  = "__path__"
+                    replacement   = "/var/log/pods/*$1/*.log"
+                  }
+                }
+
+                loki.source.file "kubernetes_pods" {
+                  targets    = discovery.relabel.kubernetes_pods.output
+                  forward_to = [loki.process.kubernetes_pods.receiver]
+
+                  file_match {
+                    enabled = true
+                  }
+                }
+
+                loki.process "kubernetes_pods" {
+                  forward_to = [loki.write.default.receiver]
+
+                  stage.cri { }
+
+                  stage.limit {
+                    rate  = 1000
+                    burst = 2000
+                  }
+
+                  stage.truncate {
                     rule {
-                      source_labels = ["__meta_kubernetes_pod_controller_name"]
-                      regex         = "([0-9a-z-.]+?)(-[0-9a-f]{8,10})?"
-                      target_label  = "__tmp_controller_name"
+                      limit       = "250KiB"
+                      source_type = "line"
                     }
+                  }
+                }
 
-                    rule {
-                      source_labels = ["__meta_kubernetes_pod_label_app_kubernetes_io_name", "__meta_kubernetes_pod_label_app", "__tmp_controller_name", "__meta_kubernetes_pod_name"]
-                      regex         = "^;*([^;]+)(;.*)?$"
-                      target_label  = "app"
-                    }
+                loki.write "default" {
+                  endpoint {
+                    url = "http://loki.__NAMESPACE__.svc.cluster.local:3100/loki/api/v1/push"
+                  }
+                }
 
-                    rule {
-                      source_labels = ["__meta_kubernetes_pod_label_app_kubernetes_io_instance", "__meta_kubernetes_pod_label_instance"]
-                      regex         = "^;*([^;]+)(;.*)?$"
-                      target_label  = "instance"
-                    }
+                otelcol.receiver.otlp "default" {
+                  grpc {
+                    endpoint = "0.0.0.0:4317"
+                  }
 
-                    rule {
-                      source_labels = ["__meta_kubernetes_namespace"]
-                      target_label  = "namespace"
-                    }
+                  http {
+                    endpoint = "0.0.0.0:4318"
+                  }
 
-                    rule {
-                      source_labels = ["namespace", "app"]
-                      separator     = "/"
-                      target_label  = "job"
-                    }
+                  output {
+                    traces = [otelcol.processor.k8sattributes.default.input]
+                  }
+                }
 
-                    rule {
-                      source_labels = ["__meta_kubernetes_pod_name"]
-                      target_label  = "pod"
-                    }
+                // Adds the namespace of the pod that sent each trace as k8s.namespace.name. The pod is found from
+                // the address the traces come from.
+                otelcol.processor.k8sattributes "default" {
+                  extract {
+                    metadata = ["k8s.namespace.name"]
+                  }
 
-                    rule {
-                      source_labels = ["__meta_kubernetes_pod_container_name"]
-                      target_label  = "container"
-                    }
-
-                    rule {
-                      source_labels = ["__meta_kubernetes_pod_uid", "__meta_kubernetes_pod_container_name"]
-                      separator     = "/"
-                      target_label  = "__path__"
-                      replacement   = "/var/log/pods/*$1/*.log"
+                  pod_association {
+                    source {
+                      from = "connection"
                     }
                   }
 
-                  loki.source.file "kubernetes_pods" {
-                    targets    = discovery.relabel.kubernetes_pods.output
-                    forward_to = [loki.process.kubernetes_pods.receiver]
+                  output {
+                    traces = [otelcol.processor.filter.probes.input]
+                  }
+                }
 
-                    file_match {
-                      enabled = true
-                    }
+                // Drops the spans of probe and metrics-scrape calls (readiness, liveness, startup, /metrics) and
+                // static files (scripts, styles, images, fonts), so only real requests are stored and counted.
+                otelcol.processor.filter "probes" {
+                  error_mode = "ignore"
+
+                  traces {
+                    span = [
+                      "attributes[\"http.target\"] != nil and IsMatch(attributes[\"http.target\"], \"^/(health(/(live|ready|started))?|healthz|livez|readyz|actuator/(health(/.*)?|prometheus|metrics)|metrics)([?].*)?$\")",
+                      "attributes[\"url.path\"] != nil and IsMatch(attributes[\"url.path\"], \"^/(health(/(live|ready|started))?|healthz|livez|readyz|actuator/(health(/.*)?|prometheus|metrics)|metrics)([?].*)?$\")",
+                      "name == \"grpc.health.v1.Health/Check\"",
+                      "attributes[\"http.target\"] != nil and IsMatch(attributes[\"http.target\"], \"^(/(assets|images|static|_next/static|_next/image)(/.*)?|/manifest[.]json|/favicon[.]ico|/robots[.]txt|.*[.](js|mjs|css|map|svg|png|jpg|jpeg|gif|ico|webp|woff2?|ttf|eot))([?].*)?$\")",
+                      "attributes[\"url.path\"] != nil and IsMatch(attributes[\"url.path\"], \"^(/(assets|images|static|_next/static|_next/image)(/.*)?|/manifest[.]json|/favicon[.]ico|/robots[.]txt|.*[.](js|mjs|css|map|svg|png|jpg|jpeg|gif|ico|webp|woff2?|ttf|eot))([?].*)?$\")",
+                    ]
                   }
 
-                  loki.process "kubernetes_pods" {
-                    forward_to = [loki.write.default.receiver]
+                  output {
+                    traces = [otelcol.processor.batch.default.input]
+                  }
+                }
 
-                    stage.cri { }
+                otelcol.processor.batch "default" {
+                  output {
+                    traces = [otelcol.exporter.otlp.tempo.input]
+                  }
+                }
 
-                    stage.limit {
-                      rate  = 1000
-                      burst = 2000
-                    }
+                otelcol.exporter.otlp "tempo" {
+                  client {
+                    endpoint = "tempo.__NAMESPACE__.svc.cluster.local:4317"
 
-                    stage.truncate {
-                      rule {
-                        limit       = "250KiB"
-                        source_type = "line"
-                      }
+                    tls {
+                      insecure = true
                     }
                   }
+                }
 
-                  loki.write "default" {
-                    endpoint {
-                      url = "http://loki.__NAMESPACE__.svc.cluster.local:3100/loki/api/v1/push"
-                    }
+                prometheus.exporter.unix "node" {
+                  procfs_path    = "/host/proc"
+                  sysfs_path     = "/host/sys"
+                  rootfs_path    = "/host/root"
+                  udev_data_path = "/host/root/run/udev/data"
+
+                  filesystem {
+                    mount_points_exclude = "^/(dev|proc|sys|run/containerd/.+|var/lib/docker/.+|var/lib/kubelet/.+)($|/)"
+                    fs_types_exclude     = "^(autofs|binfmt_misc|bpf|cgroup2?|configfs|debugfs|devpts|devtmpfs|fusectl|hugetlbfs|iso9660|mqueue|nsfs|overlay|proc|procfs|pstore|rpc_pipefs|securityfs|selinuxfs|squashfs|sysfs|tracefs|erofs)$"
                   }
+                }
 
-                  otelcol.receiver.otlp "default" {
-                    grpc {
-                      endpoint = "0.0.0.0:4317"
-                    }
+            storagePath: /var/lib/alloy/data
 
-                    http {
-                      endpoint = "0.0.0.0:4318"
-                    }
+            extraPorts:
+              - name: otlp-grpc
+                port: 4317
+                targetPort: 4317
+                protocol: TCP
+              - name: otlp-http
+                port: 4318
+                targetPort: 4318
+                protocol: TCP
 
-                    output {
-                      traces = [otelcol.processor.k8sattributes.default.input]
-                    }
-                  }
+            mounts:
+              varlog: true
+              extra:
+                - name: alloy-data
+                  mountPath: /var/lib/alloy
+                - name: host-proc
+                  mountPath: /host/proc
+                  readOnly: true
+                - name: host-sys
+                  mountPath: /host/sys
+                  readOnly: true
+                - name: host-root
+                  mountPath: /host/root
+                  mountPropagation: HostToContainer
+                  readOnly: true
 
-                  // Adds the namespace of the pod that sent each trace as k8s.namespace.name. The pod is found from
-                  // the address the traces come from.
-                  otelcol.processor.k8sattributes "default" {
-                    extract {
-                      metadata = ["k8s.namespace.name"]
-                    }
+            securityContext:
+              runAsUser: 0
+              runAsGroup: 0
 
-                    pod_association {
-                      source {
-                        from = "connection"
-                      }
-                    }
+            resources:
+              requests:
+                cpu: 50m
+                memory: 256Mi
+              limits:
+                cpu: 300m
+                memory: 1Gi
 
-                    output {
-                      traces = [otelcol.processor.filter.probes.input]
-                    }
-                  }
+          controller:
+            hostNetwork: true
+            hostPID: true
+            dnsPolicy: ClusterFirstWithHostNet
 
-                  // Drops the spans of probe and metrics-scrape calls (readiness, liveness, startup, /metrics) and
-                  // static files (scripts, styles, images, fonts), so only real requests are stored and counted.
-                  otelcol.processor.filter "probes" {
-                    error_mode = "ignore"
+            tolerations:
+              - operator: Exists
 
-                    traces {
-                      span = [
-                        "attributes[\"http.target\"] != nil and IsMatch(attributes[\"http.target\"], \"^/(health(/(live|ready|started))?|healthz|livez|readyz|actuator/(health(/.*)?|prometheus|metrics)|metrics)([?].*)?$\")",
-                        "attributes[\"url.path\"] != nil and IsMatch(attributes[\"url.path\"], \"^/(health(/(live|ready|started))?|healthz|livez|readyz|actuator/(health(/.*)?|prometheus|metrics)|metrics)([?].*)?$\")",
-                        "name == \"grpc.health.v1.Health/Check\"",
-                        "attributes[\"http.target\"] != nil and IsMatch(attributes[\"http.target\"], \"^(/(assets|images|static|_next/static|_next/image)(/.*)?|/manifest[.]json|/favicon[.]ico|/robots[.]txt|.*[.](js|mjs|css|map|svg|png|jpg|jpeg|gif|ico|webp|woff2?|ttf|eot))([?].*)?$\")",
-                        "attributes[\"url.path\"] != nil and IsMatch(attributes[\"url.path\"], \"^(/(assets|images|static|_next/static|_next/image)(/.*)?|/manifest[.]json|/favicon[.]ico|/robots[.]txt|.*[.](js|mjs|css|map|svg|png|jpg|jpeg|gif|ico|webp|woff2?|ttf|eot))([?].*)?$\")",
-                      ]
-                    }
+            volumes:
+              extra:
+                - name: alloy-data
+                  hostPath:
+                    path: /var/lib/alloy
+                    type: DirectoryOrCreate
+                - name: host-proc
+                  hostPath:
+                    path: /proc
+                - name: host-sys
+                  hostPath:
+                    path: /sys
+                - name: host-root
+                  hostPath:
+                    path: /
 
-                    output {
-                      traces = [otelcol.processor.batch.default.input]
-                    }
-                  }
+          rbac:
+            rules:
+              - apiGroups: [""]
+                resources: ["pods"]
+                verbs: ["get", "list", "watch"]
+            clusterRules:
+              - apiGroups: [""]
+                resources: ["pods"]
+                verbs: ["get", "list", "watch"]
 
-                  otelcol.processor.batch "default" {
-                    output {
-                      traces = [otelcol.exporter.otlp.tempo.input]
-                    }
-                  }
-
-                  otelcol.exporter.otlp "tempo" {
-                    client {
-                      endpoint = "tempo.__NAMESPACE__.svc.cluster.local:4317"
-
-                      tls {
-                        insecure = true
-                      }
-                    }
-                  }
-
-                  prometheus.exporter.unix "node" {
-                    procfs_path    = "/host/proc"
-                    sysfs_path     = "/host/sys"
-                    rootfs_path    = "/host/root"
-                    udev_data_path = "/host/root/run/udev/data"
-
-                    filesystem {
-                      mount_points_exclude = "^/(dev|proc|sys|run/containerd/.+|var/lib/docker/.+|var/lib/kubelet/.+)($|/)"
-                      fs_types_exclude     = "^(autofs|binfmt_misc|bpf|cgroup2?|configfs|debugfs|devpts|devtmpfs|fusectl|hugetlbfs|iso9660|mqueue|nsfs|overlay|proc|procfs|pstore|rpc_pipefs|securityfs|selinuxfs|squashfs|sysfs|tracefs|erofs)$"
-                    }
-                  }
-
-              storagePath: /var/lib/alloy/data
-
-              extraPorts:
-                - name: otlp-grpc
-                  port: 4317
-                  targetPort: 4317
-                  protocol: TCP
-                - name: otlp-http
-                  port: 4318
-                  targetPort: 4318
-                  protocol: TCP
-
-              mounts:
-                varlog: true
-                extra:
-                  - name: alloy-data
-                    mountPath: /var/lib/alloy
-                  - name: host-proc
-                    mountPath: /host/proc
-                    readOnly: true
-                  - name: host-sys
-                    mountPath: /host/sys
-                    readOnly: true
-                  - name: host-root
-                    mountPath: /host/root
-                    mountPropagation: HostToContainer
-                    readOnly: true
-
-              securityContext:
-                runAsUser: 0
-                runAsGroup: 0
-
-              resources:
-                requests:
-                  cpu: 50m
-                  memory: 256Mi
-                limits:
-                  cpu: 300m
-                  memory: 1Gi
-
-            controller:
-              hostNetwork: true
-              hostPID: true
-              dnsPolicy: ClusterFirstWithHostNet
-
-              tolerations:
-                - operator: Exists
-
-              volumes:
-                extra:
-                  - name: alloy-data
-                    hostPath:
-                      path: /var/lib/alloy
-                      type: DirectoryOrCreate
-                  - name: host-proc
-                    hostPath:
-                      path: /proc
-                  - name: host-sys
-                    hostPath:
-                      path: /sys
-                  - name: host-root
-                    hostPath:
-                      path: /
-
-            rbac:
-              rules:
-                - apiGroups: [""]
-                  resources: ["pods"]
-                  verbs: ["get", "list", "watch"]
-              clusterRules:
-                - apiGroups: [""]
-                  resources: ["pods"]
-                  verbs: ["get", "list", "watch"]
-
-            serviceMonitor:
-              enabled: true
+          serviceMonitor:
+            enabled: true
           EOF
           sed -i "s/__NAMESPACE__/$K8S_NAMESPACE/g" alloy-values.yaml
           cat alloy-values.yaml
