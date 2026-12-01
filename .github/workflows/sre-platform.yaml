@@ -518,12 +518,21 @@ jobs:
       - name: Install/Upgrade Alloy
         run: |
           set -e
-          helm upgrade --install alloy grafana/alloy \
-            --namespace "$K8S_NAMESPACE" \
-            --create-namespace \
-            -f alloy-values.yaml \
-            --atomic \
-            --timeout 10m
+          success=false
+          for i in 1 2 3; do
+            if helm upgrade --install alloy grafana/alloy \
+              --namespace "$K8S_NAMESPACE" \
+              --create-namespace \
+              -f alloy-values.yaml \
+              --atomic \
+              --timeout 10m; then
+              success=true
+              break
+            fi
+            echo "Attempt $i failed (likely a transient GitHub release fetch error), retrying in 15s..."
+            sleep 15
+          done
+          $success || exit 1
 
       - name: Apply Alloy node-exporter PodMonitor
         run: |
