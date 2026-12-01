@@ -18,6 +18,7 @@ env:
   PROJECT_ID: ${{ secrets.PROJECT_ID }}
   GKE_CLUSTER: ${{ secrets.CLUSTER_NAME }}
   GKE_ZONE: ${{ secrets.ZONE }}
+  CLOUDSDK_CONTAINER_USE_APPLICATION_DEFAULT_CREDENTIALS: true
   GAR_REGION: ${{ secrets.GAR_LOCATION }}
   GAR_REPOSITORY: ${{ secrets.GAR_REPOSITORY_NAME }}
   IMAGE_NAME: uni-research-app
@@ -98,6 +99,9 @@ jobs:
             --set ingress.staticIpName="$STATIC_IP_NAME" \
             --set ingress.managedCertName="app-mc" \
             --set ingress.appHost="www.duvindu.org" \
+            --set ingress.grafanaHost="grafana.duvindu.org" \
+            --set ingress.grafanaService.name="prometheus-grafana" \
+            --set ingress.grafanaService.port="80" \
             --set secrets.dbName="$DB_NAME" \
             --set secrets.dbUser="$DB_USER" \
             --set secrets.dbPass="$DB_PASS" \

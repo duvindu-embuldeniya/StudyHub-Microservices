@@ -1,4 +1,4 @@
-namespace: logger
+namespace: dev
 app:
   name: app
   image:
@@ -82,6 +82,10 @@ ingress:
   staticIpName: ""
   managedCertName: ""
   appHost: ""
+  grafanaHost: ""
+  grafanaService:
+    name: ""
+    port: ""
 hpa:
   minReplicas: 1
   maxReplicas: 2

@@ -19,3 +19,13 @@ spec:
             name: {{ .Values.service.name }}
             port:
               number: {{ .Values.service.port }}
+  - host: {{ .Values.ingress.grafanaHost }}
+    http:
+      paths:
+      - path: /*
+        pathType: ImplementationSpecific
+        backend:
+          service:
+            name: {{ .Values.ingress.grafanaService.name }}
+            port:
+              number: {{ .Values.ingress.grafanaService.port }}
